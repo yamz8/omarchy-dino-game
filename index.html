@@ -1,0 +1,1079 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dino</title>
+<meta name="description" content="Jump the cacti, duck the birds, run as far as you can">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--background); color: var(--foreground); font-family: ui-monospace, "JetBrainsMono Nerd Font", monospace; user-select: none; }
+  canvas { display: block; }
+  #hud { position: fixed; inset: 16px 20px auto 20px; display: flex; justify-content: flex-end; align-items: baseline; gap: 18px; font-size: 22px; letter-spacing: 2px; pointer-events: none; }
+  #score { font-weight: 700; }
+  #score.flash { color: var(--accent); }
+  body:has(#title.show) #hud { visibility: hidden; }
+  .screen { position: fixed; inset: 0; display: none; place-items: center; text-align: center; pointer-events: none; background: color-mix(in srgb, var(--background) 45%, transparent); }
+  .screen.show { display: grid; }
+  .screen > div { padding: 28px 44px; border-radius: 14px; background: color-mix(in srgb, var(--background) 88%, transparent); border: 1px solid color-mix(in srgb, var(--foreground) 14%, transparent); }
+  .screen button, .screen [data-click] { pointer-events: auto; }
+  .screen h1 { margin: 0 0 16px; font-size: 64px; letter-spacing: 4px; color: var(--accent); }
+  .screen p { margin: 8px 0; font-size: 18px; }
+  .key { color: var(--accent); }
+  .dim { color: color-mix(in srgb, var(--foreground) 55%, var(--background)); }
+  #title.show, #over.show, #paused.show { align-items: start; padding-top: 4vh; }
+  #title h1 { font-size: 52px; margin-bottom: 8px; }
+  #title > div, #over > div, #paused > div { background: color-mix(in srgb, var(--background) 76%, transparent); }
+  #help table { margin: 12px auto; border-spacing: 20px 6px; font-size: 18px; text-align: left; }
+</style>
+<!-- three.js 0.180 and its bloom passes, as one global THREE. Game Vibes keeps
+     three.min.js beside the games, since a page opened from a file can load a
+     script next to it but not a module. -->
+<script src="../three.min.js"></script>
+</head>
+<body>
+<div id="hud"><span id="hi-wrap" class="dim" hidden>HI <span id="best">—</span></span><span id="score">00000</span></div>
+
+<div id="title" class="screen show"><div>
+  <h1>DINO</h1>
+  <p>Jump the cacti. Duck the birds. Run as far as you can.</p>
+  <p><span class="key">Space</span> or <span class="key">↑</span> jump · hold for a higher jump · <span class="key">↓</span> duck · <span class="key">Space</span> to start</p>
+  <p class="dim">? for all controls</p>
+</div></div>
+
+<div id="paused" class="screen"><div>
+  <h1>PAUSED</h1>
+  <p>Press <span class="key">Esc</span> to resume</p>
+  <p class="leave">Press <span class="key">Q</span> to go back to Game Vibes</p>
+</div></div>
+
+<div id="over" class="screen"><div>
+  <h1 id="over-title">GAME OVER</h1>
+  <p id="over-detail"></p>
+  <p id="over-best" class="key"></p>
+  <p>Press <span class="key">Space</span> to play again</p>
+</div></div>
+
+<div id="help" class="screen"><div>
+  <h1>CONTROLS</h1>
+  <table>
+    <tr><td class="key">Space / ↑ / W</td><td>Jump. Hold for a higher jump</td></tr>
+    <tr><td class="key">↓ / S</td><td>Duck. In the air, drop fast</td></tr>
+    <tr><td class="key">Esc / P</td><td>Pause, resume, back to all games</td></tr>
+    <tr><td class="key">M</td><td>Sound on or off</td></tr>
+    <tr><td class="key">?</td><td>This help</td></tr>
+  </table>
+  <p class="dim">Press any key to close</p>
+</div></div>
+
+<script type="module">
+
+// =============================================================================
+// SETTINGS — change these.
+// NAME namespaces saved data. PALETTE is the desktop's theme, which Game Vibes hands the game
+// as it opens; the colours written here only stand in without one, so leave them and take
+// every colour in the game from PALETTE.
+// =============================================================================
+const NAME = 'dino';
+const PALETTE = themed({
+  mode: 'dark',
+  background: '#1a1b26', foreground: '#a9b1d6', accent: '#7aa2f7', muted: '#414868',
+  red: '#f7768e', green: '#9ece6a', yellow: '#e0af68', blue: '#7aa2f7', magenta: '#ad8ee6', cyan: '#449dab', orange: '#eb927b',
+});
+const BEST_IS = 'higher';                 // 'lower' for times and move counts: then only a won round can set it
+const formatScore = value => {
+  const n = Math.max(0, Math.floor(value));
+  return String(n).padStart(Math.max(5, String(n).length), '0');
+};
+const KEY_REPEAT = false;                 // true: a held move key repeats, for cursors on boards and cards
+
+// =============================================================================
+// THE FRAME, PART ONE: what the game builds on. Keep it; change only ACTIONS, the camera,
+// the lights and the fog. The game may use: renderer, scene, camera, sun, fitCamera, saved,
+// random, isHeld, wasPressed, pointer, wasClicked, pick, pickPlane, sound, noise,
+// score, best, state, shake, $. Names starting with _ are the frame's alone.
+// =============================================================================
+
+// omarchy-games-vibes-launch opens the game as index.html#palette=<the current theme as JSON>, and
+// `omarchy agent look page --theme` does the same for another theme. #seed=1 replays the same round.
+function launchParam(name) {
+  return new URLSearchParams(location.hash.slice(1)).get(name);
+}
+
+function themed(fallback) {
+  let current = {};
+  try { current = JSON.parse(launchParam('palette') ?? '{}'); } catch {}
+  const palette = { ...fallback };
+  for (const key of Object.keys(fallback)) {
+    const value = current[key];
+    if (key === 'mode' ? value === 'light' || value === 'dark' : /^#[0-9a-f]{6}$/i.test(value ?? '')) palette[key] = value;
+  }
+  return palette;
+}
+
+for (const [key, value] of Object.entries(PALETTE)) document.documentElement.style.setProperty(`--${key}`, value);
+
+// Saved data. Storage can fail or hold junk; the game must still run.
+const saved = {
+  get(key, fallback) { try { const v = JSON.parse(localStorage.getItem(`omarchy-game:${NAME}:${key}`)); return v ?? fallback; } catch { return fallback; } },
+  set(key, value) { try { localStorage.setItem(`omarchy-game:${NAME}:${key}`, JSON.stringify(value)); } catch {} },
+};
+
+// Seeded randomness, so #seed=1 plays the same round on every run.
+let _seed = Number(launchParam('seed') ?? Date.now()) >>> 0;
+function random() {
+  _seed = (_seed + 0x6d2b79f5) >>> 0;
+  let t = Math.imul(_seed ^ (_seed >>> 15), _seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+// Without WebGL nothing can draw, so say so in the window rather than show a title screen that never starts.
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (error) {
+  for (const screen of document.querySelectorAll('.screen, #hud')) screen.remove();
+  document.body.insertAdjacentHTML('beforeend', '<div class="screen show"><div><h1>NO 3D</h1><p>This game needs WebGL, and the browser could not start it on this computer.</p><p class="dim"></p></div></div>');
+  document.querySelector('.screen .dim').textContent = error.message;
+  throw error;
+}
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(PALETTE.background);
+scene.fog = new THREE.Fog(PALETTE.background, 40, 140);
+
+const camera = new THREE.PerspectiveCamera(22, innerWidth / innerHeight, 0.1, 220);
+
+// Lit this way, a MeshStandardMaterial shows close to its PALETTE colour in dark and light themes alike.
+const _light = PALETTE.mode === 'light';
+scene.add(new THREE.HemisphereLight('#ffffff', PALETTE.background, _light ? 0.7 : 0.9));
+const sun = new THREE.DirectionalLight('#ffffff', _light ? 1.2 : 1.5);
+sun.position.set(6, 15, 8);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, near: 1, far: 50 });
+scene.add(sun);
+
+// Aim the camera down at a width × depth area around target, tilted from the horizontal, and back it
+// off until all four corners of the area are inside the window with a margin. Call it from resized().
+function fitCamera(width, depth, { tilt = 0.9, target = [0, 0, 0], margin = 0.9 } = {}) {
+  const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([x, z]) => new THREE.Vector3(target[0] + x * width / 2, target[1], target[2] + z * depth / 2));
+  const place = distance => {
+    camera.position.set(target[0], target[1] + distance * Math.sin(tilt), target[2] + distance * Math.cos(tilt));
+    camera.lookAt(...target);
+    camera.updateMatrixWorld();
+  };
+  const fits = () => corners.every(corner => {
+    if (corner.clone().applyMatrix4(camera.matrixWorldInverse).z >= 0) return false;   // behind the camera
+    const p = corner.clone().project(camera);
+    return Math.abs(p.x) <= margin && Math.abs(p.y) <= margin;
+  });
+  let near = 0.5, far = 1000;
+  for (let i = 0; i < 40; i++) {
+    const distance = (near + far) / 2;
+    place(distance);
+    if (fits()) far = distance; else near = distance;
+  }
+  place(far);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  if (typeof resized === 'function') resized();
+});
+
+// Keys. isHeld() is what is down now. wasPressed() is what went down since it was last asked: once per
+// frame for the screens, and once per simulation step inside update(), so a press is never lost or doubled.
+const ACTIONS = {
+  left: ['ArrowLeft', 'KeyA'], right: ['ArrowRight', 'KeyD'], up: ['ArrowUp', 'KeyW'], down: ['ArrowDown', 'KeyS'],
+  action: ['Space', 'Enter'], pause: ['Escape', 'KeyP'], leave: ['KeyQ'], mute: ['KeyM'], help: ['Slash'],
+};
+const _held = new Set(), _pressed = new Set(), _stepPressed = new Set();
+let _inStep = false;
+const isHeld = action => ACTIONS[action].some(code => _held.has(code));
+const wasPressed = action => ACTIONS[action].some(code => (_inStep ? _stepPressed : _pressed).has(code));
+addEventListener('keydown', event => {
+  if (Object.values(ACTIONS).flat().includes(event.code)) event.preventDefault();
+  const moving = ['left', 'right', 'up', 'down'].some(action => ACTIONS[action].includes(event.code));
+  if (!event.repeat || (KEY_REPEAT && moving)) { _pressed.add(event.code); _stepPressed.add(event.code); }
+  _held.add(event.code);
+  _unlockSound();
+});
+addEventListener('keyup', event => _held.delete(event.code));
+addEventListener('blur', () => { _held.clear(); if (state === 'playing') show('paused'); });
+
+// The mouse, for games that want it. pointer.x/y run -1..1 across the window; wasClicked(button) works
+// like wasPressed (0 left, 1 middle, 2 right); pick(objects) is the nearest hit under the pointer, or null.
+const pointer = new THREE.Vector2(), _clicks = new Set(), _stepClicks = new Set(), _raycaster = new THREE.Raycaster();
+const wasClicked = (button = 0) => (_inStep ? _stepClicks : _clicks).has(button);
+renderer.domElement.addEventListener('pointermove', event => pointer.set(event.clientX / innerWidth * 2 - 1, -(event.clientY / innerHeight) * 2 + 1));
+renderer.domElement.addEventListener('pointerdown', event => { _clicks.add(event.button); _stepClicks.add(event.button); _unlockSound(); });
+renderer.domElement.addEventListener('contextmenu', event => event.preventDefault());
+document.addEventListener('mousedown', event => { if (event.target.closest('button')) event.preventDefault(); });  // a clicked button must not keep focus for Space
+function pick(objects) {
+  _raycaster.setFromCamera(pointer, camera);
+  return _raycaster.intersectObjects(objects, true)[0] ?? null;
+}
+function pickPlane(y = 0) {
+  _raycaster.setFromCamera(pointer, camera);
+  return _raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -y), new THREE.Vector3());
+}
+
+// Sound, synthesized so the game stays one file. Browsers allow it only after a key press or click.
+let _audio = null, _muted = saved.get('muted', false);
+function _unlockSound() {
+  try { _audio ??= new AudioContext(); _audio.resume(); } catch {}
+}
+function sound(freq = 440, seconds = 0.1, type = 'square', slideTo = freq, volume = 0.15) {
+  if (_muted || _audio?.state !== 'running') return;
+  const t = _audio.currentTime, osc = _audio.createOscillator(), gain = _audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(1, slideTo), t + seconds);
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+  osc.connect(gain).connect(_audio.destination);
+  osc.start(t);
+  osc.stop(t + seconds);
+}
+// Noise for knocks, thuds, explosions and mechanical clicks: lower `tone` sounds duller.
+function noise(seconds = 0.15, volume = 0.2, tone = 2000) {
+  if (_muted || _audio?.state !== 'running') return;
+  const t = _audio.currentTime, buffer = _audio.createBuffer(1, Math.ceil(_audio.sampleRate * seconds), _audio.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  const source = _audio.createBufferSource(), filter = _audio.createBiquadFilter(), gain = _audio.createGain();
+  source.buffer = buffer;
+  filter.type = 'lowpass';
+  filter.frequency.value = tone;
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
+  source.connect(filter).connect(gain).connect(_audio.destination);
+  source.start(t);
+}
+
+const $ = id => document.getElementById(id);
+let state = 'title', score = 0, best = saved.get('best', null), shake = 0;
+let _helpFrom = 'title';
+
+// =============================================================================
+// THE GAME — the offline dinosaur. The runner's numbers (jump, gaps, speed,
+// night every 700) are that game's. Shapes are ours, in the desktop's colours.
+// Goal: run as far as you can. Space/↑ jumps (hold for height), ↓ ducks or fast-falls.
+// A touch ends the run. Score is distance. Speed climbs; birds arrive; night falls.
+// =============================================================================
+const SCALE = 0.06;          // world units per pixel of the original 600×150 runner
+const DINO_X = 50;           // sprite left, in those pixels
+const GROUND = 140;          // feet line
+const WORLD_X = -8;
+const FPS = 60;
+
+const TYPES = [
+  { type: 'small', width: 17, height: 35, yPos: 105, multipleSpeed: 4, minGap: 120, minSpeed: 0 },
+  { type: 'large', width: 25, height: 50, yPos: 90, multipleSpeed: 7, minGap: 120, minSpeed: 0 },
+  { type: 'bird', width: 46, height: 40, yPos: [100, 75, 50], multipleSpeed: 999, minGap: 150, minSpeed: 8.5, speedOffset: 0.8 },
+];
+
+const geos = {};
+const box = (w, h, d) => geos[`${w},${h},${d}`] ??= new THREE.BoxGeometry(w, h, d);
+const mix = (a, b, t) => new THREE.Color(a).lerp(new THREE.Color(b), t);
+const worldX = chromeX => WORLD_X + (chromeX - DINO_X) * SCALE;
+const worldY = chromeY => (GROUND - chromeY) * SCALE;
+
+let ink, hero, belly, cactusMat, birdMat, eyeMat, groundMat, hillMat, farHillMat, cloudMat, moonMat, shadeMat, starMat, sunDiscMat, blobMat, moteMat;
+let dino, head, jaw, eye, legL, legR;
+let pools, bumps, pebbles, clouds, hills, farHills, moon, moonShade, stars, sunDisc, blob, motes;
+let groundTex, skyTex, groundCanvas, skyCanvas, paintedNight = -1;
+let composer = null;
+
+let yPos = 93, jumpV = 0, jumping = false, ducking = false, speedDrop = false, reachedMin = false;
+let jumpWasHeld = false, opening = false, crashed = false;
+let chromeSpeed = 6, distanceRan = 0, runningTime = 0;
+let invertTimer = 0, nightOn = false, nightAmount = 0, moonPhase = 0;
+let flash = 0, squash = 0, runT = 0, duckAmt = 0, blinkT = 0, flapT = 0, dustT = 0;
+let obstacles = [], recent = [];
+
+const day = {}, night = {};
+const mood = {
+  ink: new THREE.Color(), paper: new THREE.Color(), ground: new THREE.Color(),
+  hill: new THREE.Color(), farHill: new THREE.Color(), cloud: new THREE.Color(), hero: new THREE.Color(),
+  belly: new THREE.Color(), cactus: new THREE.Color(), bird: new THREE.Color(), skyTop: new THREE.Color(),
+};
+const BLACK = new THREE.Color('#000000');
+
+function hex(color) {
+  return '#' + color.getHexString();
+}
+
+function paintScenes() {
+  if (paintedNight >= 0 && Math.abs(paintedNight - nightAmount) < 0.035) return;
+  paintedNight = nightAmount;
+  const ground = groundCanvas.getContext('2d');
+  ground.fillStyle = hex(mood.ground);
+  ground.fillRect(0, 0, 512, 512);
+  ground.globalAlpha = 0.35;
+  ground.fillStyle = hex(mood.ink);
+  for (let i = 0; i < 70; i++) {
+    const x = (i * 97) % 512, y = (i * 61) % 512;
+    ground.fillRect(x, y, 4 + (i % 7), 3 + (i % 3));
+    if (i % 5 === 0) ground.fillRect(x, y + 8, 22 + (i % 18), 2);
+  }
+  ground.globalAlpha = 0.16;
+  ground.fillStyle = hex(mood.paper);
+  for (let i = 0; i < 18; i++) ground.fillRect((i * 131) % 512, (i * 47) % 512, 28, 6);
+  ground.globalAlpha = 1;
+  groundTex.needsUpdate = true;
+
+  const sky = skyCanvas.getContext('2d');
+  const fade = sky.createLinearGradient(0, 0, 0, 256);
+  fade.addColorStop(0, hex(mood.skyTop));
+  fade.addColorStop(0.72, hex(mood.paper));
+  fade.addColorStop(1, hex(mood.ground));
+  sky.fillStyle = fade;
+  sky.fillRect(0, 0, 8, 256);
+  skyTex.needsUpdate = true;
+}
+
+function lit(color, glow) {
+  return new THREE.MeshStandardMaterial({
+    color, roughness: 0.78, metalness: 0,
+    emissive: color, emissiveIntensity: PALETTE.mode === 'dark' ? glow : 0.02,
+  });
+}
+
+function outline(points, holes = []) {
+  const shape = new THREE.Shape();
+  shape.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length; i++) shape.lineTo(points[i][0], points[i][1]);
+  shape.closePath();
+  for (const hole of holes) {
+    const path = new THREE.Path();
+    path.moveTo(hole[0][0], hole[0][1]);
+    for (let i = hole.length - 1; i >= 0; i--) path.lineTo(hole[i][0], hole[i][1]);
+    shape.holes.push(path);
+  }
+  return shape;
+}
+
+function extrude(points, depth, material, holes) {
+  const geo = new THREE.ExtrudeGeometry(outline(points, holes), {
+    depth, bevelEnabled: true, bevelThickness: 0.85, bevelSize: 0.7, bevelSegments: 2, curveSegments: 2,
+  });
+  geo.translate(0, 0, -depth / 2);
+  const mesh = new THREE.Mesh(geo, material);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+function part(parent, w, h, d, x, y, z, material) {
+  const mesh = new THREE.Mesh(box(w, h, d), material ?? ink);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+function cap(parent, x, y, z, sx, sy, material) {
+  const mesh = new THREE.Mesh(geos.cap ??= new THREE.SphereGeometry(1, 12, 8), material);
+  mesh.position.set(x, y, z);
+  mesh.scale.set(sx, sy, sx * 0.85);
+  mesh.castShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+function cactusShape(tall) {
+  return tall
+    ? [[7, 0], [7, 22], [1, 22], [1, 36], [4, 42], [8, 38], [8, 48], [16, 48], [16, 40], [16, 30], [22, 30], [22, 44], [24, 48], [24, 26], [16, 26], [16, 0]]
+    : [[4, 0], [4, 16], [1, 16], [1, 28], [4, 33], [7, 29], [7, 34], [12, 34], [12, 18], [16, 18], [16, 30], [16, 14], [12, 14], [12, 0]];
+}
+
+function makeCactus(kind) {
+  const g = new THREE.Group();
+  const tall = kind === 'large';
+  const w = tall ? 25 : 17;
+  if (!geos[kind]) {
+    geos[kind] = new THREE.ExtrudeGeometry(outline(cactusShape(tall)), {
+      depth: tall ? 8 : 6, bevelEnabled: true, bevelThickness: 0.8, bevelSize: 0.6, bevelSegments: 2, curveSegments: 1,
+    });
+    geos[kind].translate(0, 0, tall ? -4 : -3);
+  }
+  const geo = geos[kind];
+  const parts = [];
+  for (let i = 0; i < 3; i++) {
+    const mesh = new THREE.Mesh(geo, cactusMat);
+    mesh.position.x = i * w;
+    mesh.castShadow = true;
+    g.add(mesh);
+    parts.push(mesh);
+  }
+  g.userData.parts = parts;
+  g.scale.setScalar(SCALE);
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+
+function makeWing(x, y, z) {
+  const pivot = new THREE.Group();
+  pivot.position.set(x, y, z);
+  const blade = new THREE.Mesh(box(22, 2.2, 1.4), birdMat);
+  blade.position.set(10, 0, 0);
+  blade.castShadow = true;
+  pivot.add(blade);
+  return pivot;
+}
+
+function makeBird() {
+  const g = new THREE.Group();
+  g.add(extrude([
+    [1, 21], [12, 24], [16, 29], [22, 31], [36, 27], [44, 22], [38, 16], [22, 15], [14, 17], [10, 19],
+  ], 5, birdMat, [[[18, 25], [22, 25], [22, 29], [18, 29]]]));
+  const wingA = makeWing(26, 23, 1.2);
+  const wingB = makeWing(26, 20, -1.2);
+  g.add(wingA, wingB);
+  g.userData.wingA = wingA;
+  g.userData.wingB = wingB;
+  g.scale.setScalar(SCALE);
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+
+function makeCloud() {
+  const g = new THREE.Group();
+  const bits = [[0, 0, 1.5, 0.42], [0.72, 0.12, 1.05, 0.36], [-0.78, 0.08, 0.95, 0.34], [0.22, 0.3, 0.85, 0.3]];
+  for (const [x, y, w, h] of bits) {
+    const m = new THREE.Mesh(box(w, h, 0.28), cloudMat);
+    m.position.set(x, y, 0);
+    g.add(m);
+  }
+  scene.add(g);
+  return g;
+}
+
+function build() {
+  day.ink = new THREE.Color(PALETTE.foreground);
+  day.paper = new THREE.Color(PALETTE.background);
+  day.ground = mix(PALETTE.background, PALETTE.muted, 0.55);
+  day.hill = mix(PALETTE.background, PALETTE.foreground, 0.28);
+  day.farHill = mix(PALETTE.background, PALETTE.foreground, 0.14);
+  day.cloud = mix(PALETTE.foreground, PALETTE.background, 0.42);
+  day.hero = mix(PALETTE.foreground, PALETTE.accent, 0.55);
+  day.belly = mix(PALETTE.accent, '#ffffff', 0.35);
+  day.cactus = mix(PALETTE.green, PALETTE.foreground, 0.28);
+  day.bird = mix(PALETTE.orange, PALETTE.foreground, 0.2);
+  night.ink = mix(PALETTE.foreground, '#ffffff', PALETTE.mode === 'light' ? 0.92 : 0.28);
+  night.paper = mix(PALETTE.background, '#000000', PALETTE.mode === 'light' ? 0.9 : 0.58);
+  night.ground = mix(PALETTE.background, '#000000', PALETTE.mode === 'light' ? 0.82 : 0.5);
+  night.hill = mix(PALETTE.foreground, '#000000', PALETTE.mode === 'light' ? 0.62 : 0.42);
+  night.farHill = mix(PALETTE.foreground, '#000000', PALETTE.mode === 'light' ? 0.78 : 0.62);
+  night.cloud = mix(PALETTE.foreground, '#ffffff', 0.5);
+  night.hero = mix(PALETTE.accent, '#ffffff', PALETTE.mode === 'light' ? 0.25 : 0.62);
+  night.belly = mix(PALETTE.accent, '#ffffff', 0.7);
+  night.cactus = mix(PALETTE.green, '#ffffff', PALETTE.mode === 'light' ? 0.45 : 0.4);
+  night.bird = mix(PALETTE.orange, '#ffffff', PALETTE.mode === 'light' ? 0.4 : 0.35);
+
+  ink = new THREE.MeshBasicMaterial({ color: day.ink });
+  hero = lit(day.hero, 0.42);
+  belly = lit(day.belly, 0.2);
+  cactusMat = lit(day.cactus, 0.18);
+  birdMat = lit(day.bird, 0.16);
+  eyeMat = new THREE.MeshBasicMaterial({ color: day.paper });
+  groundMat = new THREE.MeshBasicMaterial({ color: day.ground });
+  hillMat = new THREE.MeshStandardMaterial({ color: day.hill, roughness: 0.9, metalness: 0 });
+  farHillMat = new THREE.MeshBasicMaterial({ color: day.farHill });
+  cloudMat = new THREE.MeshBasicMaterial({ color: day.cloud });
+  moonMat = new THREE.MeshBasicMaterial({ color: mix(PALETTE.foreground, '#ffffff', 0.75), transparent: true, opacity: 0, fog: false });
+  shadeMat = new THREE.MeshBasicMaterial({ color: day.paper, transparent: true, opacity: 0, fog: false });
+  starMat = new THREE.MeshBasicMaterial({ color: mix(PALETTE.foreground, '#ffffff', 0.8), transparent: true, opacity: 0, fog: false });
+  blobMat = new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.22, depthWrite: false });
+  sunDiscMat = new THREE.MeshBasicMaterial({ color: mix(PALETTE.yellow, '#ffffff', 0.25), transparent: true, opacity: 0.85, fog: false });
+
+  groundCanvas = document.createElement('canvas');
+  groundCanvas.width = 512;
+  groundCanvas.height = 512;
+  groundTex = new THREE.CanvasTexture(groundCanvas);
+  groundTex.wrapS = groundTex.wrapT = THREE.RepeatWrapping;
+  groundTex.repeat.set(6, 3);
+  groundTex.colorSpace = THREE.SRGBColorSpace;
+  groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  skyCanvas = document.createElement('canvas');
+  skyCanvas.width = 8;
+  skyCanvas.height = 256;
+  skyTex = new THREE.CanvasTexture(skyCanvas);
+  skyTex.colorSpace = THREE.SRGBColorSpace;
+  skyTex.magFilter = THREE.LinearFilter;
+
+  const sky = new THREE.Mesh(new THREE.PlaneGeometry(140, 70), new THREE.MeshBasicMaterial({ map: skyTex, fog: false }));
+  sky.position.set(0, 12, -16);
+  scene.add(sky);
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(120, 48), new THREE.MeshBasicMaterial({ map: groundTex }));
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.set(2, 0, 6);
+  floor.receiveShadow = true;
+  scene.add(floor);
+  const shadows = new THREE.Mesh(floor.geometry, new THREE.ShadowMaterial({ opacity: 0.28 }));
+  shadows.rotation.x = -Math.PI / 2;
+  shadows.position.set(2, 0.015, 8);
+  shadows.receiveShadow = true;
+  scene.add(shadows);
+
+  const line = new THREE.Mesh(new THREE.BoxGeometry(90, 0.09, 0.12), ink);
+  line.position.set(2, 0.06, 0.15);
+  scene.add(line);
+
+  bumps = Array.from({ length: 22 }, (_, i) => {
+    const h = 0.1 + (i % 5) * 0.045;
+    const mesh = new THREE.Mesh(box(0.18 + (i % 3) * 0.12, h, 0.08), ink);
+    mesh.position.set(-24 + i * 2.5, h / 2 + 0.05, -0.2);
+    scene.add(mesh);
+    return mesh;
+  });
+  pebbles = Array.from({ length: 28 }, (_, i) => {
+    const mesh = new THREE.Mesh(box(0.1 + (i % 4) * 0.04, 0.06, 0.08), ink);
+    mesh.position.set(-22 + i * 1.7, 0.04, 0.15 + (i % 3) * 0.12);
+    scene.add(mesh);
+    return mesh;
+  });
+
+  hills = [0, 1, 2, 3, 4, 5, 6].map(i => {
+    const height = 1.8 + (i % 3) * 0.7;
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 1.7 + (i % 3) * 0.45, height, 5), hillMat);
+    mesh.rotation.y = i * 0.4;
+    mesh.position.set(-20 + i * 6.2, height / 2 - 0.05, -5.5);
+    mesh.castShadow = true;
+    scene.add(mesh);
+    return mesh;
+  });
+  farHills = [0, 1, 2, 3, 4].map(i => {
+    const height = 3.2 + (i % 3) * 1.4;
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 3.4 + (i % 2), height, 5), farHillMat);
+    mesh.position.set(-22 + i * 11, height / 2 - 0.4, -11);
+    scene.add(mesh);
+    return mesh;
+  });
+
+  clouds = Array.from({ length: 8 }, makeCloud);
+  const cloudSpots = [[-14, 4.6], [-8, 6.8], [-2, 5.1], [3, 8.2], [8, 4.8], [13, 7.4], [18, 5.6], [6, 9.4]];
+  clouds.forEach((cloud, i) => {
+    cloud.position.set(cloudSpots[i][0], cloudSpots[i][1], -3.5 - (i % 3) * 1.4);
+    cloud.scale.setScalar(0.7 + (i % 4) * 0.28);
+  });
+
+  sunDisc = new THREE.Mesh(new THREE.CircleGeometry(0.72, 28), sunDiscMat);
+  sunDisc.position.set(6.2, 6.8, -9);
+  scene.add(sunDisc);
+  moon = new THREE.Mesh(new THREE.SphereGeometry(0.78, 24, 16), moonMat);
+  moon.position.set(-5.5, 6.6, -8.5);
+  scene.add(moon);
+  moonShade = new THREE.Mesh(new THREE.SphereGeometry(0.76, 20, 14), shadeMat);
+  moon.add(moonShade);
+
+  stars = Array.from({ length: 18 }, (_, i) => {
+    const s = 0.05 + (i % 3) * 0.03;
+    const mesh = new THREE.Mesh(box(s, s, s), starMat);
+    mesh.position.set(-16 + (i * 2.4) % 34, 3.6 + (i % 6) * 0.85, -7);
+    scene.add(mesh);
+    return mesh;
+  });
+
+  dino = new THREE.Group();
+  // One beveled silhouette: tail, body, head, snout, and an eye hole. Feet at y=0.
+  dino.add(extrude([
+    [-8, 40], [-2, 47], [8, 42], [18, 34], [26, 36], [28, 46], [42, 46], [43, 38], [51, 36], [51, 30],
+    [43, 28], [36, 24], [30, 17], [20, 14], [12, 16], [8, 28], [2, 36], [-4, 36],
+  ], 11, hero, [[[33, 40], [38, 40], [38, 44], [33, 44]]]));
+  eye = part(dino, 5.4, 4.6, 2.2, 35.5, 42, 6.4, hero);
+  eye.visible = false;
+  head = { rotation: { z: 0 } };
+  jaw = { rotation: { z: 0 } };
+  legL = new THREE.Group();
+  legR = new THREE.Group();
+  const legShape = [[-3.2, 0], [3.2, 0], [4, -7], [2, -13], [7, -15.5], [7, -18], [-2, -18], [-1.5, -13], [-2.4, -7]];
+  for (const [leg, x, z] of [[legL, 16, 2], [legR, 26, -2]]) {
+    leg.position.set(x, 16, z);
+    leg.add(extrude(legShape, 6, hero));
+    dino.add(leg);
+  }
+  dino.scale.setScalar(SCALE);
+  scene.add(dino);
+
+  blob = new THREE.Mesh(new THREE.CircleGeometry(0.85, 18), blobMat);
+  blob.rotation.x = -Math.PI / 2;
+  blob.position.y = 0.03;
+  scene.add(blob);
+
+  const motePos = new Float32Array(40 * 3);
+  motePos.fill(-40);
+  const moteGeo = new THREE.BufferGeometry();
+  moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+  moteMat = new THREE.PointsMaterial({ color: day.ink, size: 0.14, transparent: true, depthWrite: false });
+  motes = new THREE.Points(moteGeo, moteMat);
+  motes.frustumCulled = false;
+  motes.userData.state = Array.from({ length: 40 }, () => ({ x: 0, y: -40, z: 0, vx: 0, vy: 0, life: 0 }));
+  motes.userData.slot = 0;
+  scene.add(motes);
+
+  pools = {
+    small: Array.from({ length: 8 }, () => makeCactus('small')),
+    large: Array.from({ length: 6 }, () => makeCactus('large')),
+    bird: Array.from({ length: 5 }, makeBird),
+  };
+
+  sun.position.set(-8, 18, 14);
+  const fill = new THREE.DirectionalLight('#ffffff', PALETTE.mode === 'light' ? 0.35 : 0.55);
+  fill.position.set(4, 6, 18);
+  scene.add(fill);
+  if (PALETTE.mode === 'dark') {
+    const ratio = renderer.getPixelRatio();
+    composer = new THREE.EffectComposer(renderer, new THREE.WebGLRenderTarget(innerWidth * ratio, innerHeight * ratio, { type: THREE.HalfFloatType, samples: 4 }));
+    composer.addPass(new THREE.RenderPass(scene, camera));
+    composer.addPass(new THREE.UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.2, 0.35, 0.62));
+    composer.addPass(new THREE.OutputPass());
+  }
+}
+
+function resized() {
+  camera.fov = 22;
+  camera.aspect = innerWidth / innerHeight;
+  const span = 18;
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+  const dist = (span / 2) / Math.tan(hFov / 2) * 1.06;
+  const look = new THREE.Vector3(-0.4, 3.7, 0);
+  camera.position.set(look.x, look.y + dist * 0.02, dist);
+  camera.lookAt(look);
+  camera.updateProjectionMatrix();
+  scene.fog.near = dist * 0.72;
+  scene.fog.far = dist * 2.1;
+  composer?.setSize(innerWidth, innerHeight);
+  Object.assign(sun.shadow.camera, { left: -22, right: 22, top: 12, bottom: -8, near: 1, far: 70 });
+  sun.shadow.camera.updateProjectionMatrix();
+}
+
+function claim(type) {
+  const mesh = pools[type].find(item => !item.visible) ?? pools[type][0];
+  mesh.visible = true;
+  return mesh;
+}
+
+function puff(x, y, n, spread) {
+  const stateMotes = motes.userData.state;
+  for (let i = 0; i < n; i++) {
+    const mote = stateMotes[motes.userData.slot];
+    motes.userData.slot = (motes.userData.slot + 1) % stateMotes.length;
+    mote.x = x;
+    mote.y = y;
+    mote.z = (Math.random() - 0.5) * 0.35;
+    mote.vx = (Math.random() - 0.5) * spread;
+    mote.vy = Math.random() * spread * 0.7;
+    mote.life = 0.26 + Math.random() * 0.2;
+  }
+}
+
+function startJump() {
+  if (jumping || ducking) return;
+  jumping = true;
+  reachedMin = false;
+  speedDrop = false;
+  jumpV = -10 - chromeSpeed / 10;
+  noise(0.07, 0.14, 2100);
+  puff(worldX(58), 0.18, 7, 1.5);
+}
+
+function endJump() {
+  if (reachedMin && jumpV < -5) jumpV = -5;
+}
+
+function spawnObstacle() {
+  let type = null;
+  for (let attempt = 0; attempt < 6 && !type; attempt++) {
+    const candidate = TYPES[Math.floor(random() * TYPES.length)];
+    if (chromeSpeed < candidate.minSpeed) continue;
+    if (recent.length >= 2 && recent[0] === candidate.type && recent[1] === candidate.type) continue;
+    type = candidate;
+  }
+  type ??= TYPES[0];
+  let size = 1 + Math.floor(random() * 3);
+  if (type.type === 'bird' || (size > 1 && type.multipleSpeed > chromeSpeed)) size = 1;
+  const width = type.width * size;
+  const oy = Array.isArray(type.yPos) ? type.yPos[Math.floor(random() * type.yPos.length)] : type.yPos;
+  const minGap = Math.round(width * chromeSpeed + type.minGap * 0.6);
+  const gap = minGap + Math.floor(random() * (Math.round(minGap * 1.5) - minGap + 1));
+  const speedOffset = type.speedOffset ? (random() < 0.5 ? -type.speedOffset : type.speedOffset) : 0;
+  const mesh = claim(type.type);
+  mesh.userData.parts?.forEach((piece, i) => { piece.visible = i < size; });
+  obstacles.push({ type: type.type, size, width, height: type.height, yPos: oy, x: 600 + type.width, gap, speedOffset, followed: false, mesh });
+  recent.unshift(type.type);
+  if (recent.length > 2) recent.length = 2;
+}
+
+function hitTest() {
+  const boxA = ducking ? { x: 2, y: 22, w: 52, h: 22 } : { x: 6, y: 6, w: 32, h: 36 };
+  for (const obstacle of obstacles) {
+    if (obstacle.x > 120 || obstacle.x + obstacle.width < 36) continue;
+    const boxB = obstacle.type === 'bird'
+      ? { x: 8, y: 12, w: 28, h: 16 }
+      : { x: 3, y: 1, w: Math.max(4, obstacle.width - 6), h: obstacle.height - 2 };
+    const ax = DINO_X + boxA.x, ay = yPos + boxA.y;
+    const bx = obstacle.x + boxB.x, by = obstacle.yPos + boxB.y;
+    if (ax < bx + boxB.w && ax + boxA.w > bx && ay < by + boxB.h && ay + boxA.h > by) return obstacle;
+  }
+  return null;
+}
+
+function scrollBy(distance) {
+  for (const bump of bumps) {
+    bump.position.x -= distance;
+    if (bump.position.x < -26) bump.position.x += 56;
+  }
+  for (const pebble of pebbles) {
+    pebble.position.x -= distance;
+    if (pebble.position.x < -26) pebble.position.x += 52;
+  }
+  for (const cloud of clouds) {
+    cloud.position.x -= distance * 0.08;
+    if (cloud.position.x < -18) cloud.position.x += 42;
+  }
+  for (const hill of hills) {
+    hill.position.x -= distance * 0.22;
+    if (hill.position.x < -26) hill.position.x += 50;
+  }
+  for (const hill of farHills) {
+    hill.position.x -= distance * 0.08;
+    if (hill.position.x < -28) hill.position.x += 58;
+  }
+  groundTex.offset.x = (groundTex.offset.x + distance * 0.045) % 1;
+  moon.position.x -= distance * 0.035;
+  if (moon.position.x < -16) moon.position.x += 34;
+  for (const star of stars) {
+    star.position.x -= distance * 0.02;
+    if (star.position.x < -16) star.position.x += 34;
+  }
+}
+
+function placeActors() {
+  dino.position.set(worldX(DINO_X), worldY(yPos + 47), 0);
+  for (const obstacle of obstacles) {
+    obstacle.mesh.position.set(worldX(obstacle.x), worldY(obstacle.yPos + obstacle.height), 0);
+  }
+}
+
+function reset() {
+  yPos = 93;
+  jumpV = 0;
+  jumping = false;
+  ducking = false;
+  speedDrop = false;
+  reachedMin = false;
+  jumpWasHeld = false;
+  opening = true;
+  crashed = false;
+  chromeSpeed = 6;
+  distanceRan = 0;
+  runningTime = 0;
+  invertTimer = 0;
+  nightOn = false;
+  nightAmount = 0;
+  flash = 0;
+  squash = 0;
+  runT = 0;
+  duckAmt = 0;
+  dustT = 0;
+  score = 0;
+  for (const obstacle of obstacles) obstacle.mesh.visible = false;
+  obstacles = [];
+  recent = [];
+  placeActors();
+  applyMood();
+}
+
+function update(dt) {
+  const frames = dt * FPS;
+  const jumpHeld = isHeld('action') || isHeld('up');
+  const down = isHeld('down');
+
+  if (opening) {
+    opening = false;
+    startJump();
+  }
+  if ((wasPressed('action') || wasPressed('up')) && !jumping && !ducking) startJump();
+  if (jumpWasHeld && !jumpHeld) endJump();
+  jumpWasHeld = jumpHeld;
+  if (down && jumping && !speedDrop) {
+    speedDrop = true;
+    jumpV = 1;
+  }
+  if (!down) speedDrop = false;
+  ducking = down && !jumping;
+
+  if (jumping) {
+    yPos += jumpV * (speedDrop ? 3 : 1) * frames;
+    jumpV += 0.6 * frames;
+    if (yPos < 63 || speedDrop) reachedMin = true;
+    if (yPos < 30 || speedDrop) endJump();
+    if (yPos >= 93) {
+      yPos = 93;
+      jumping = false;
+      jumpV = 0;
+      reachedMin = false;
+      speedDrop = false;
+      squash = 1;
+      noise(0.04, 0.07, 620);
+      puff(worldX(56), 0.12, 5, 1.1);
+    }
+  }
+
+  const previous = score;
+  distanceRan += chromeSpeed * frames;
+  runningTime += dt * 1000;
+  if (chromeSpeed < 13) chromeSpeed = Math.min(13, chromeSpeed + 0.001 * frames);
+  score = Math.round(distanceRan * 0.025);
+  if (Math.floor(score / 100) > Math.floor(previous / 100)) {
+    flash = 0.75;
+    sound(784, 0.09, 'square', 1046, 0.05);
+  }
+  if (invertTimer > 0) {
+    invertTimer += dt * 1000;
+    if (invertTimer > 12000) {
+      invertTimer = 0;
+      nightOn = false;
+    }
+  } else if (score > 0 && Math.floor(score / 700) > Math.floor(previous / 700)) {
+    nightOn = true;
+    invertTimer = dt * 1000;
+    moonPhase = (moonPhase + 1) % 7;
+  }
+
+  scrollBy(chromeSpeed * frames * SCALE);
+  if (runningTime > 3000) {
+    for (const obstacle of obstacles) obstacle.x -= (chromeSpeed + obstacle.speedOffset) * frames;
+    obstacles = obstacles.filter(obstacle => {
+      if (obstacle.x + obstacle.width >= -40) return true;
+      obstacle.mesh.visible = false;
+      return false;
+    });
+    if (!obstacles.length) spawnObstacle();
+    else {
+      const last = obstacles[obstacles.length - 1];
+      if (!last.followed && last.x + last.width + last.gap < 600) {
+        last.followed = true;
+        spawnObstacle();
+      }
+    }
+  }
+
+  const hit = hitTest();
+  placeActors();
+  if (!hit) return;
+  crashed = true;
+  shake = 0.55;
+  noise(0.42, 0.32, 260);
+  sound(170, 0.28, 'square', 48, 0.08);
+  puff(dino.position.x + 1.1, 1.3, 18, 3.2);
+  endRound(false, { title: 'GAME OVER', detail: hit.type === 'bird' ? 'Hit a bird' : 'Hit a cactus' });
+}
+
+function applyMood() {
+  const n = nightAmount;
+  mood.ink.copy(day.ink).lerp(night.ink, n);
+  mood.paper.copy(day.paper).lerp(night.paper, n);
+  mood.ground.copy(day.ground).lerp(night.ground, n);
+  mood.hill.copy(day.hill).lerp(night.hill, n);
+  mood.farHill.copy(day.farHill).lerp(night.farHill, n);
+  mood.cloud.copy(day.cloud).lerp(night.cloud, n);
+  mood.hero.copy(day.hero).lerp(night.hero, n);
+  mood.belly.copy(day.belly).lerp(night.belly, n);
+  mood.cactus.copy(day.cactus).lerp(night.cactus, n);
+  mood.bird.copy(day.bird).lerp(night.bird, n);
+  mood.skyTop.copy(mood.paper).lerp(BLACK, 0.28 + n * 0.2);
+  ink.color.copy(mood.ink);
+  hero.color.copy(mood.hero);
+  hero.emissive.copy(mood.hero);
+  belly.color.copy(mood.belly);
+  belly.emissive.copy(mood.belly);
+  cactusMat.color.copy(mood.cactus);
+  cactusMat.emissive.copy(mood.cactus);
+  birdMat.color.copy(mood.bird);
+  birdMat.emissive.copy(mood.bird);
+  eyeMat.color.copy(mood.paper);
+  groundMat.color.copy(mood.ground);
+  hillMat.color.copy(mood.hill);
+  farHillMat.color.copy(mood.farHill);
+  cloudMat.color.copy(mood.cloud);
+  sunDiscMat.opacity = (PALETTE.mode === 'light' ? 0.95 : 0.7) * (1 - n);
+  paintScenes();
+  shadeMat.color.copy(mood.paper);
+  moteMat.color.copy(mood.ink);
+  scene.background.copy(mood.paper);
+  scene.fog.color.copy(mood.paper);
+  const glow = Math.max(nightAmount, PALETTE.mode === 'dark' ? 0.35 : 0);
+  moonMat.opacity = nightAmount;
+  shadeMat.opacity = nightAmount;
+  starMat.opacity = nightAmount * 0.9;
+  moonShade.position.x = (moonPhase - 3) * 0.24;
+  blobMat.opacity = 0.16 + glow * 0.04;
+}
+
+function draw(dt) {
+  nightAmount = THREE.MathUtils.damp(nightAmount, nightOn ? 1 : 0, 3.4, dt);
+  applyMood();
+  placeActors();
+
+  duckAmt = THREE.MathUtils.damp(duckAmt, ducking ? 1 : 0, 20, dt);
+  squash = THREE.MathUtils.damp(squash, 0, 7, dt);
+  const bulk = 1.16;
+  dino.scale.set(SCALE * bulk * (1 + duckAmt * 0.22), SCALE * bulk * (1 - duckAmt * 0.38) * (1 - squash * 0.12), SCALE * bulk);
+  dino.rotation.z = THREE.MathUtils.damp(dino.rotation.z, crashed ? -0.05 : jumping ? 0.04 : 0, 8, dt);
+
+  if (state === 'playing' && !jumping && !crashed) runT += dt;
+  const swing = Math.sin(runT * 12 * Math.PI);
+  const legLTarget = crashed ? 0.28 : ducking ? 0.62 : jumping ? 0.42 : swing * 0.62;
+  const legRTarget = crashed ? -0.16 : ducking ? 0.2 : jumping ? -0.38 : -swing * 0.62;
+  legL.rotation.z = THREE.MathUtils.damp(legL.rotation.z, legLTarget, 16, dt);
+  legR.rotation.z = THREE.MathUtils.damp(legR.rotation.z, legRTarget, 16, dt);
+
+  if (state === 'title') blinkT += dt;
+  eye.visible = state === 'title' ? blinkT % 3.6 > 3.4 : crashed;
+
+  if (state === 'playing') flapT += dt;
+  const flap = Math.sin(flapT * 9);
+  for (const obstacle of obstacles) {
+    if (obstacle.type !== 'bird') continue;
+    obstacle.mesh.userData.wingA.rotation.z = 0.95 + flap * 0.4;
+    obstacle.mesh.userData.wingB.rotation.z = -0.55 - flap * 0.3;
+  }
+
+  const air = THREE.MathUtils.clamp(dino.position.y / 2.2, 0, 1);
+  blob.position.x = dino.position.x + 1.15;
+  blob.position.z = 0.35;
+  blob.scale.set(1 + air * 0.45, 0.42, 1);
+  blobMat.opacity = (0.2 - air * 0.12) * (1 - nightAmount * 0.3);
+
+  if (state === 'playing' && !jumping && !ducking && !crashed) {
+    dustT += dt;
+    if (dustT > 0.16) {
+      dustT = 0;
+      puff(dino.position.x + 0.55, 0.08, 2, 0.7);
+    }
+  }
+  const positions = motes.geometry.attributes.position.array;
+  motes.userData.state.forEach((mote, i) => {
+    if (mote.life > 0) {
+      mote.life -= dt;
+      mote.x += mote.vx * dt;
+      mote.y += mote.vy * dt;
+      mote.vy -= dt * 2.4;
+    }
+    positions[i * 3] = mote.life > 0 ? mote.x : 0;
+    positions[i * 3 + 1] = mote.life > 0 ? mote.y : -40;
+    positions[i * 3 + 2] = mote.life > 0 ? mote.z : 0;
+  });
+  motes.geometry.attributes.position.needsUpdate = true;
+
+  if (flash > 0) {
+    flash -= dt;
+    $('score').classList.toggle('flash', Math.floor((0.75 - flash) * 8) % 2 === 0);
+  } else $('score').classList.remove('flash');
+  $('hi-wrap').hidden = best === null;
+}
+
+// =============================================================================
+// THE FRAME, PART TWO: screens, rounds and the loop. Keep it.
+// =============================================================================
+$('best').textContent = best === null ? '—' : formatScore(best);
+
+function show(next) {
+  state = next;
+  for (const id of ['title', 'paused', 'over', 'help']) $(id).classList.toggle('show', id === next || (id === 'over' && next === 'won'));
+}
+
+function startRound() {
+  reset();
+  _stepPressed.clear();               // the key that started the round is not its first move
+  _stepClicks.clear();
+  show('playing');
+  sound(440, 0.12, 'square', 880);
+}
+
+function endRound(won, { title, detail } = {}) {
+  if (state !== 'playing') return;
+  // A first round that scored nothing sets no best worth cheering.
+  const isBest = BEST_IS === 'lower' ? won && (best === null || score < best) : score > (best ?? 0);
+  if (isBest) { best = score; saved.set('best', best); $('best').textContent = formatScore(best); }
+  $('over-title').textContent = title ?? (won ? 'YOU WIN' : 'GAME OVER');
+  $('over-detail').textContent = detail ?? `Score ${formatScore(score)}`;
+  $('over-best').textContent = isBest ? 'New best!' : '';
+  show(won ? 'won' : 'over');
+}
+
+for (const line of document.querySelectorAll('.leave')) line.hidden = history.length <= 1;
+
+// The loop: keys → fixed-step simulation → draw → render. Game rules never run in draw.
+const STEP = 1 / 120, _clock = new THREE.Clock();
+let _accumulator = 0;
+
+function frame() {
+  const dt = Math.min(_clock.getDelta(), 0.1);       // a hidden window must not leap ahead
+
+  if (wasPressed('mute')) { _muted = !_muted; saved.set('muted', _muted); }
+  if (state === 'help') {
+    if (_pressed.size) show(_helpFrom);
+  } else if (wasPressed('help') && state !== 'playing') {
+    _helpFrom = state;
+    show('help');
+  } else if ((state === 'title' || state === 'over' || state === 'won') && wasPressed('pause') && history.length > 1) {
+    history.back();                                      // back to Game Vibes, which opened the game
+  } else if (state === 'title' || state === 'over' || state === 'won') {
+    const kept = typeof screenInput === 'function' && [..._pressed].some(code => screenInput(code));
+    if (!kept && (wasPressed('action') || wasClicked(0))) startRound();
+  } else if (state === 'paused') {
+    if (wasPressed('pause')) show('playing');
+    else if (wasPressed('leave') && history.length > 1) history.back();   // back to Game Vibes, mid-round
+  } else if (wasPressed('pause')) {
+    show('paused');
+  } else {
+    _accumulator += dt;
+    for (let steps = 0; _accumulator >= STEP && steps < 12 && state === 'playing'; steps++) {
+      _inStep = true;
+      update(STEP);
+      _inStep = false;
+      _stepPressed.clear();
+      _stepClicks.clear();
+      _accumulator -= STEP;
+    }
+  }
+  if (state !== 'playing') { _accumulator = 0; _stepPressed.clear(); _stepClicks.clear(); }
+  _pressed.clear();
+  _clicks.clear();
+
+  if (typeof draw === 'function') draw(dt, _accumulator / STEP);
+  $('score').textContent = formatScore(score);
+  shake = Math.max(0, shake - dt);
+  const shakeX = (Math.random() - 0.5) * shake, shakeY = (Math.random() - 0.5) * shake;
+  camera.position.x += shakeX;
+  camera.position.y += shakeY;
+  if (composer) composer.render();
+  else renderer.render(scene, camera);
+  camera.position.x -= shakeX;
+  camera.position.y -= shakeY;
+}
+
+build();
+if (typeof resized === 'function') resized();
+reset();
+renderer.setAnimationLoop(frame);
+</script>
+</body>
+</html>
